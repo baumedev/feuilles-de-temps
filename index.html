@@ -159,6 +159,15 @@ tr.sous td { color: var(--encre-2); font-size: 13px; padding-top: 5px; padding-b
 tr.sous td:first-child { padding-left: 30px; }
 
 .onglets { display: flex; gap: 6px; margin-bottom: 12px; overflow-x: auto; }
+.emp-semaine .tete-emp { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; }
+.emp-semaine .tete-emp .nom { font-weight: 700; font-size: 17px; flex: 1; }
+.emp-semaine .tete-emp .tot { font-weight: 800; font-size: 18px; font-variant-numeric: tabular-nums; }
+.emp-semaine .ch { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px solid var(--ligne); }
+.emp-semaine .ch .n { flex: 1; min-width: 0; font-weight: 600; }
+.emp-semaine .ch .j { color: var(--encre-2); font-size: 12px; }
+.emp-semaine .ch .h { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pt { width: 10px; height: 10px; border-radius: 50%; flex: none; display: inline-block; }
+@media print { .emp-semaine { break-inside: avoid; } }
 .onglets button { border: 1px solid var(--ligne); background: var(--carte); border-radius: 99px; padding: 7px 14px; font-weight: 600; font-size: 14px; cursor: pointer; white-space: nowrap; }
 .onglets button.actif { background: var(--encre); color: #fff; border-color: var(--encre); }
 .puces { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
@@ -530,7 +539,7 @@ const S = {
   vue: "heures",
   semaine: lundiDe(new Date()),
   semaineAdmin: lundiDe(new Date()),
-  rapportOnglet: "chantier",
+  rapportOnglet: "semaine", semaineRapport: lundiDe(new Date()), semaineTout: true,
   rc: (() => { const l = lundiDe(new Date()); return { chantierId: null, debut: ymd(ajouterJours(l, -14)), fin: ymd(ajouterJours(l, -1)), tout: false }; })(),
   rapport: { debut: ymd(new Date(new Date().getFullYear(), new Date().getMonth(), 1)), fin: ymd(new Date()), tout: false, ouverts: new Set() },
   paie: (() => { const l = lundiDe(new Date()); return { debut: ymd(ajouterJours(l, -7)), fin: ymd(ajouterJours(l, -1)) }; })(),
@@ -1385,12 +1394,79 @@ function selecteurPeriode(etat, apresChangement) {
 }
 
 async function vueRapports() {
-  const onglets = [["chantier", "Par chantier"], ["sommaire", "Tous les chantiers"]];
-  const contenu = S.rapportOnglet === "sommaire" ? await vueSommaire() : await vueRapportChantier();
+  const onglets = [["semaine", "Semaine par employé"], ["chantier", "Par chantier"], ["sommaire", "Tous les chantiers"]];
+  const contenu = S.rapportOnglet === "sommaire" ? await vueSommaire() : S.rapportOnglet === "chantier" ? await vueRapportChantier() : await vueSemaineEquipe();
   return h("div", null,
     h("div", { class: "onglets no-print" }, onglets.map(([cle, nom]) =>
       h("button", { class: S.rapportOnglet === cle ? "actif" : "", onclick: () => { S.rapportOnglet = cle; rendre(); } }, nom))),
     contenu);
+}
+
+// Résumé d'une semaine : chaque employé, ses heures par chantier (et les jours)
+async function vueSemaineEquipe() {
+  const lundi = S.semaineRapport;
+  const fin = ajouterJours(lundi, 6);
+  const [brutes, absences] = await Promise.all([
+    chargerEntrees({ debut: ymd(lundi), fin: ymd(fin) }),
+    chargerAbsences({ debut: ymd(lundi), fin: ymd(fin) }),
+  ]);
+  const entrees = brutes.filter((e) => S.semaineTout ? e.statut !== "refuse" : e.statut === "approuve");
+  const enAttente = brutes.filter((e) => e.statut === "soumis").length;
+  const JC = ["dim", "lun", "mar", "mer", "jeu", "ven", "sam"];
+  const jourCourt = (d) => JC[versDate(d).getDay()];
+  const employes = [...S.profils.values()]
+    .filter((p) => p.role !== "comptable" && (p.actif || entrees.some((e) => e.employe_id === p.id)))
+    .sort((a, b) => a.nom.localeCompare(b.nom, "fr"));
+  const ordreJours = (l) => [...new Set(l.map((e) => e.date))].sort();
+
+  const cartes = employes.map((p) => {
+    const siennes = entrees.filter((e) => e.employe_id === p.id);
+    const abs = absences.filter((a) => a.employe_id === p.id).sort((a, b) => a.date.localeCompare(b.date));
+    const parCh = new Map();
+    for (const e of siennes) parCh.set(e.chantier_id, (parCh.get(e.chantier_id) || []).concat(e));
+    const lignes = [...parCh.entries()].map(([id, l]) => ({ id, l, h: somme(l, (e) => e.heures) })).sort((a, b) => b.h - a.h);
+    return h("div", { class: "carte emp-semaine" },
+      h("div", { class: "tete-emp" }, h("span", { class: "nom" }, p.nom),
+        h("span", { class: "tot" }, siennes.length ? fmtH(somme(siennes, (e) => e.heures)) : "—")),
+      lignes.map(({ id, l, h: hrs }) => h("div", { class: "ch" },
+        h("span", { class: "pt", style: { background: couleurChantier(id) } }),
+        h("div", { class: "n" }, nomChantier(id),
+          h("div", { class: "j" }, ordreJours(l).map((d) => `${jourCourt(d)} ${fmtNb(somme(l.filter((e) => e.date === d), (e) => e.heures))}`).join(" · "))),
+        h("span", { class: "h" }, fmtH(hrs)))),
+      abs.length ? h("div", { class: "absences-ligne", style: { marginTop: "6px", padding: 0 } }, abs.map((a) =>
+        h("span", { class: "badge abs abs-" + a.type }, `${TYPES_ABSENCE[a.type]} (${jourCourt(a.date)})`))) : null,
+      !siennes.length && !abs.length ? h("div", { class: "muet petit" }, "Aucune heure cette semaine.") : null);
+  });
+
+  // Tableau croisé : chantiers × employés
+  const avecHeures = employes.filter((p) => entrees.some((e) => e.employe_id === p.id));
+  const chantiersSem = [...new Set(entrees.map((e) => e.chantier_id))].sort((a, b) => nomChantier(a).localeCompare(nomChantier(b), "fr"));
+  const cellule = (ch, emp) => { const v = somme(entrees.filter((e) => e.chantier_id === ch && (emp == null || e.employe_id === emp)), (e) => e.heures); return v ? fmtNb(v) : "—"; };
+  const tableau = chantiersSem.length ? h("div", { class: "carte" },
+    h("div", { class: "section-titre", style: { marginTop: 0 } }, "Tableau chantiers × employés (heures)"),
+    h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, h("th", null, "Chantier"), avecHeures.map((p) => h("th", { class: "num" }, p.nom.split(" ")[0])), h("th", { class: "num" }, "Total"))),
+      h("tbody", null,
+        chantiersSem.map((ch) => h("tr", null,
+          h("td", null, h("span", { class: "pt", style: { background: couleurChantier(ch), marginRight: "6px" } }), nomChantier(ch)),
+          avecHeures.map((p) => h("td", { class: "num" }, cellule(ch, p.id))),
+          h("td", { class: "num gras" }, cellule(ch, null)))),
+        h("tr", { class: "total" }, h("td", null, "Total"),
+          avecHeures.map((p) => h("td", { class: "num" }, fmtNb(somme(entrees.filter((e) => e.employe_id === p.id), (e) => e.heures)))),
+          h("td", { class: "num" }, fmtNb(somme(entrees, (e) => e.heures)))))))) : null;
+
+  return h("div", null,
+    h("div", { class: "no-print" }, navSemaine("semaineRapport")),
+    h("div", { class: "carte no-print", style: { padding: "10px 14px" } },
+      h("label", { class: "case", style: { margin: 0 } },
+        h("input", { type: "checkbox", checked: S.semaineTout, onchange: (e) => { S.semaineTout = e.target.checked; rendre(); } }),
+        h("span", null, "Inclure les heures pas encore approuvées"))),
+    !S.semaineTout && enAttente ? h("div", { class: "alerte jaune" }, `${enAttente} ligne${enAttente > 1 ? "s" : ""} en attente d’approbation ne ${enAttente > 1 ? "sont" : "est"} pas comptée${enAttente > 1 ? "s" : ""}.`) : null,
+    h("div", { class: "carte total-semaine" },
+      h("span", { class: "chiffre" }, fmtH(somme(entrees, (e) => e.heures))),
+      h("span", { class: "muet" }, `${etiquetteSemaine(lundi)} · ${avecHeures.length} personne${avecHeures.length > 1 ? "s" : ""} · ${chantiersSem.length} chantier${chantiersSem.length > 1 ? "s" : ""}`)),
+    cartes, tableau,
+    h("button", { class: "btn plein no-print", onclick: () => window.print() }, "Imprimer ou enregistrer en PDF"));
 }
 
 const dateTexte = (s) => { const d = versDate(s); return `${d.getDate()} ${MOIS[d.getMonth()]} ${d.getFullYear()}`; };
