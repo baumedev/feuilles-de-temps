@@ -399,6 +399,7 @@ function lundiDe(d) { const r = new Date(d.getFullYear(), d.getMonth(), d.getDat
 const JOURS = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"];
 const JOURS_COURTS = ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."];
 const MOIS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juill.", "août", "sept.", "oct.", "nov.", "déc."];
+const majuscule = (t) => t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
 const dateLongue = (d) => `${JOURS[d.getDay()]} ${d.getDate()} ${MOIS[d.getMonth()]}`;
 const dateCourte = (d) => `${JOURS_COURTS[d.getDay()]} ${d.getDate()} ${MOIS[d.getMonth()]}`;
 function etiquetteSemaine(lundi) {
@@ -539,7 +540,7 @@ const S = {
   vue: "heures",
   semaine: lundiDe(new Date()),
   semaineAdmin: lundiDe(new Date()),
-  rapportOnglet: "semaine", semaineRapport: lundiDe(new Date()), semaineTout: true,
+  rapportOnglet: "semaine", semaineRapport: lundiDe(new Date()), semaineTout: true, rapportMois: null,
   rc: (() => { const l = lundiDe(new Date()); return { chantierId: null, debut: ymd(ajouterJours(l, -14)), fin: ymd(ajouterJours(l, -1)), tout: false }; })(),
   rapport: { debut: ymd(new Date(new Date().getFullYear(), new Date().getMonth(), 1)), fin: ymd(new Date()), tout: false, ouverts: new Set() },
   paie: (() => { const l = lundiDe(new Date()); return { debut: ymd(ajouterJours(l, -7)), fin: ymd(ajouterJours(l, -1)) }; })(),
@@ -1396,10 +1397,164 @@ function selecteurPeriode(etat, apresChangement) {
 async function vueRapports() {
   const onglets = [["semaine", "Semaine par employé"], ["chantier", "Par chantier"], ["sommaire", "Tous les chantiers"]];
   const contenu = S.rapportOnglet === "sommaire" ? await vueSommaire() : S.rapportOnglet === "chantier" ? await vueRapportChantier() : await vueSemaineEquipe();
+  const auj = new Date();
+  const moisChoix = Array.from({ length: 12 }, (_, i) => new Date(auj.getFullYear(), auj.getMonth() - i, 1));
+  if (!S.rapportMois) S.rapportMois = ymd(moisChoix[0]);
+  const selMois = h("select", { "aria-label": "Mois du rapport", style: { flex: 1, minWidth: 0 }, onchange: (ev) => { S.rapportMois = ev.target.value; } },
+    moisChoix.map((d) => h("option", { value: ymd(d), selected: ymd(d) === S.rapportMois }, majuscule(`${MOIS_LONGS[d.getMonth()]} ${d.getFullYear()}`))));
+  const barrePdf = h("div", { class: "carte no-print", style: { padding: "10px 12px", display: "flex", gap: "8px", alignItems: "center" } },
+    selMois, h("button", { class: "btn primaire", style: { whiteSpace: "nowrap" }, onclick: () => rapportMensuel(versDate(S.rapportMois)) }, "Rapport du mois (PDF)"));
   return h("div", null,
+    barrePdf,
     h("div", { class: "onglets no-print" }, onglets.map(([cle, nom]) =>
       h("button", { class: S.rapportOnglet === cle ? "actif" : "", onclick: () => { S.rapportOnglet = cle; rendre(); } }, nom))),
     contenu);
+}
+
+/* ---------- Rapport mensuel imprimable (PDF) : heures par employé et par chantier ---------- */
+async function rapportMensuel(premier) {
+  // La fenêtre doit s'ouvrir tout de suite (sinon le navigateur la bloque), on la remplit ensuite
+  const w = window.open("", "_blank");
+  if (!w) { toast("Le navigateur a bloqué la fenêtre du rapport. Autorise les fenêtres pour ce site, puis réessaie.", "erreur"); return; }
+  w.document.write("<p style='font:16px system-ui;padding:24px'>Préparation du rapport…</p>");
+  try {
+    const an = premier.getFullYear(), m = premier.getMonth();
+    const debut = new Date(an, m, 1), fin = new Date(an, m + 1, 0);
+    const [brutes, absences] = await Promise.all([
+      chargerEntrees({ debut: ymd(debut), fin: ymd(fin) }),
+      chargerAbsences({ debut: ymd(debut), fin: ymd(fin) }),
+    ]);
+    const rows = brutes.filter((e) => e.statut !== "refuse");
+    const esc = (t) => String(t ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    const nb = (x) => fmtNb(Math.round(Number(x) * 100) / 100);
+    const sum = (f) => rows.reduce((t, r) => t + (f(r) ? Number(r.heures) : 0), 0);
+    const moisNom = majuscule(`${MOIS_LONGS[m]} ${an}`);
+    const ch = (id) => S.chantiers.find((c) => c.id === id) || {};
+    const pt = (id) => `<span class="pt" style="background:${couleurChantier(id)}"></span>`;
+    const libCode = (code) => { const c = codeInfo(code); return code ? `${esc(code)} · ${esc(c ? c.libelle : "")}` : "Sans code"; };
+    const ordreCode = (code) => { const c = codeInfo(code); return c ? c.ordre : 9999; };
+    const emps = [...new Set(rows.map((r) => r.employe_id))].sort((a, b) => nomEmploye(a).localeCompare(nomEmploye(b), "fr"));
+    const empsAbs = [...new Set(absences.map((a) => a.employe_id))].filter((id) => !emps.includes(id));
+    const chs = [...new Set(rows.map((r) => r.chantier_id))].sort((a, b) => nomChantier(a).localeCompare(nomChantier(b), "fr"));
+    const tot = sum(() => true), att = sum((r) => r.statut === "soumis"), qbo = sum((r) => r.exporte_qbo_le);
+    const jours = new Set(rows.map((r) => r.date)).size;
+    const prenom = (id) => esc(nomEmploye(id).split(" ")[0]);
+    const pl = (n, mot) => `${nb(n)} ${mot}${n > 1 ? "s" : ""}`;
+    const JC = ["dim", "lun", "mar", "mer", "jeu", "ven", "sam"];
+    const aujd = new Date();
+    const out = [];
+
+    out.push(`<header class="tete"><div><div class="logo">baume</div><div class="ent">Baume Reno inc. · 5930, rue de Bordeaux, Montréal</div></div>
+      <div class="titre"><div class="sur">Rapport mensuel des heures</div><h1>${esc(moisNom)}</h1>
+      <div class="per">Du 1er au ${fin.getDate()} ${MOIS_LONGS[m]} ${an} · produit le ${aujd.getDate()} ${MOIS_LONGS[aujd.getMonth()]} ${aujd.getFullYear()}</div></div></header>
+      <section class="kpis">
+        <div class="kpi"><div class="v">${nb(tot)} h</div><div class="l">Heures totales</div></div>
+        <div class="kpi"><div class="v">${emps.length}</div><div class="l">Personnes</div></div>
+        <div class="kpi"><div class="v">${chs.length}</div><div class="l">Chantiers</div></div>
+        <div class="kpi"><div class="v">${jours}</div><div class="l">Jours travaillés</div></div>
+      </section>`);
+    if (!rows.length) out.push(`<div class="note">Aucune heure entrée pour ${esc(moisNom.toLowerCase())}.</div>`);
+    else out.push(`<div class="note">${att ? `⚠ ${nb(att)} h sont encore <b>en attente d’approbation</b> (incluses dans les totaux, marquées d’un astérisque *). ` : "Toutes les heures du mois sont approuvées. "}${nb(qbo)} h sont déjà envoyées à QuickBooks.</div>`);
+
+    if (rows.length) {
+      // 1. Chantiers × employés
+      out.push(`<h2>1. Heures par chantier et par employé</h2><table class="mat"><thead><tr><th>Chantier</th><th>Client</th>${emps.map((p) => `<th class="n">${prenom(p)}</th>`).join("")}<th class="n">Total</th></tr></thead><tbody>`);
+      for (const c of chs) {
+        out.push(`<tr><td class="g">${pt(c)}${esc(nomChantier(c))}</td><td class="m">${esc(ch(c).client || "")}</td>${emps.map((p) => { const v = sum((r) => r.chantier_id === c && r.employe_id === p); return `<td class="n">${v ? nb(v) : "—"}</td>`; }).join("")}<td class="n g">${nb(sum((r) => r.chantier_id === c))}</td></tr>`);
+      }
+      out.push(`<tr class="tot"><td colspan="2">Total</td>${emps.map((p) => `<td class="n">${nb(sum((r) => r.employe_id === p))}</td>`).join("")}<td class="n">${nb(tot)}</td></tr></tbody></table>`);
+
+      // 2. Par semaine (du lundi au dimanche, coupées au mois)
+      const semaines = [];
+      for (let d = lundiDe(debut); d <= fin; d = ajouterJours(d, 7)) {
+        const a = d < debut ? debut : d, b = ajouterJours(d, 6) > fin ? fin : ajouterJours(d, 6);
+        if (rows.some((r) => r.date >= ymd(a) && r.date <= ymd(b))) semaines.push([ymd(a), ymd(b), a.getDate() === b.getDate() ? `${a.getDate()} ${MOIS[m]}` : `${a.getDate()} au ${b.getDate()} ${MOIS[m]}`]);
+      }
+      out.push(`<h2>2. Heures par semaine</h2><table class="mat"><thead><tr><th>Semaine</th>${emps.map((p) => `<th class="n">${prenom(p)}</th>`).join("")}<th class="n">Total</th></tr></thead><tbody>`);
+      for (const [a, b, lib] of semaines) {
+        const f = (r) => r.date >= a && r.date <= b;
+        out.push(`<tr><td>${esc(lib)}</td>${emps.map((p) => { const v = sum((r) => f(r) && r.employe_id === p); return `<td class="n">${v ? nb(v) : "—"}</td>`; }).join("")}<td class="n g">${nb(sum(f))}</td></tr>`);
+      }
+      out.push(`</tbody></table>`);
+    }
+
+    // 3. Par employé
+    const tousEmp = [...emps, ...empsAbs];
+    if (tousEmp.length) {
+      out.push(`<h2 class="saut">3. Détail par employé</h2><div class="grille">`);
+      for (const p of tousEmp) {
+        const mes = rows.filter((r) => r.employe_id === p);
+        const t = mes.reduce((x, r) => x + Number(r.heures), 0);
+        const nj = new Set(mes.map((r) => r.date)).size;
+        const abs = absences.filter((a) => a.employe_id === p).sort((a, b) => a.date.localeCompare(b.date));
+        out.push(`<div class="bloc"><div class="bt"><span>${esc(nomEmploye(p))}</span><span>${nb(t)} h</span></div>
+          <div class="bs">${nj ? `${pl(nj, "jour")} travaillé${nj > 1 ? "s" : ""} · moyenne ${nb(Math.round(t / nj * 10) / 10)} h/jour` : "Aucune heure ce mois-ci"}</div><table>`);
+        for (const c of chs) {
+          const l = mes.filter((r) => r.chantier_id === c);
+          if (!l.length) continue;
+          out.push(`<tr class="chl"><td>${pt(c)}${esc(nomChantier(c))}</td><td class="n g">${nb(l.reduce((x, r) => x + Number(r.heures), 0))} h</td></tr>`);
+          for (const code of [...new Set(l.map((r) => r.code_cout || ""))].sort((a, b) => ordreCode(a) - ordreCode(b))) {
+            const lc = l.filter((r) => (r.code_cout || "") === code);
+            out.push(`<tr class="cd"><td>${libCode(code)}${lc.some((r) => r.statut === "soumis") ? "*" : ""}</td><td class="n">${nb(lc.reduce((x, r) => x + Number(r.heures), 0))}</td></tr>`);
+          }
+        }
+        out.push(`</table>${abs.length ? `<div class="abs">${abs.map((a) => `${esc(TYPES_ABSENCE[a.type])} ${JC[versDate(a.date).getDay()]} ${versDate(a.date).getDate()}`).join(" · ")}</div>` : ""}</div>`);
+      }
+      out.push(`</div>`);
+    }
+
+    // 4. Par chantier : codes de coût × employés
+    if (chs.length) {
+      out.push(`<h2 class="saut">4. Détail par chantier (codes de coût)</h2>`);
+      for (const c of chs) {
+        const l = rows.filter((r) => r.chantier_id === c);
+        const dates = l.map((r) => r.date).sort();
+        const nj = new Set(dates).size;
+        const pe = emps.filter((p) => l.some((r) => r.employe_id === p));
+        const codes = [...new Set(l.map((r) => r.code_cout || ""))].sort((a, b) => ordreCode(a) - ordreCode(b));
+        const s2 = (f) => l.reduce((x, r) => x + (f(r) ? Number(r.heures) : 0), 0);
+        out.push(`<div class="bloc large"><div class="bt"><span>${pt(c)}${esc(nomChantier(c))}${ch(c).client ? ` <span class="m">— ${esc(ch(c).client)}</span>` : ""}</span><span>${nb(s2(() => true))} h</span></div>
+          <div class="bs">Du ${versDate(dates[0]).getDate()} au ${versDate(dates[dates.length - 1]).getDate()} ${MOIS_LONGS[m]} · ${pl(nj, "jour")} de chantier</div>
+          <table class="mat"><thead><tr><th>Code de coût</th>${pe.map((p) => `<th class="n">${prenom(p)}</th>`).join("")}<th class="n">Total</th></tr></thead><tbody>
+          ${codes.map((code) => `<tr><td>${libCode(code)}</td>${pe.map((p) => { const v = s2((r) => (r.code_cout || "") === code && r.employe_id === p); return `<td class="n">${v ? nb(v) : "—"}</td>`; }).join("")}<td class="n g">${nb(s2((r) => (r.code_cout || "") === code))}</td></tr>`).join("")}
+          <tr class="tot"><td>Total</td>${pe.map((p) => `<td class="n">${nb(s2((r) => r.employe_id === p))}</td>`).join("")}<td class="n">${nb(s2(() => true))}</td></tr></tbody></table></div>`);
+      }
+    }
+    out.push(`<p class="pied">${absences.length ? "" : "Absences (maladie, congé, férié) : aucune ce mois-ci. "}${att ? "* = heures en attente d’approbation. " : ""}Les heures refusées ne sont pas comptées.</p>`);
+
+    const css = `@page { size: Letter; margin: 14mm 13mm 16mm; @bottom-right { content: "Page " counter(page) " / " counter(pages); font: 9px Inter, sans-serif; color: #6b7a70; } @bottom-left { content: "Baume Réno · Rapport mensuel des heures · ${moisNom}"; font: 9px Inter, sans-serif; color: #6b7a70; } }
+*{box-sizing:border-box} body{font:10.5px/1.45 Inter,"Segoe UI",system-ui,sans-serif;color:#1d2a22;margin:0;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+@media screen { body { max-width: 816px; margin: 0 auto; padding: 24px 20px 60px; } .imp { position: sticky; top: 0; background: #fff; padding: 10px 0; margin-bottom: 10px; border-bottom: 1px solid #dfe5df; display: flex; gap: 10px; align-items: center; } .imp button { font: 600 14px Inter, system-ui, sans-serif; background: #2f6b45; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; cursor: pointer; } .imp span { color: #6b7a70; font-size: 12px; } }
+@media print { .imp { display: none; } }
+.tete{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:3px solid #2f6b45;padding-bottom:10px;margin-bottom:14px;gap:12px}
+.logo{font-size:30px;font-weight:800;color:#2f6b45;letter-spacing:-1px;line-height:1}.ent{color:#6b7a70;font-size:9.5px;margin-top:4px}
+.titre{text-align:right}.sur{text-transform:uppercase;letter-spacing:.08em;font-size:9px;color:#6b7a70;font-weight:700}h1{margin:2px 0;font-size:22px}.per{color:#6b7a70;font-size:9.5px}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px}
+.kpi{border:1px solid #dfe5df;border-radius:8px;padding:9px 10px;background:#f6f8f5}.kpi .v{font-size:18px;font-weight:800;font-variant-numeric:tabular-nums}.kpi .l{color:#6b7a70;font-size:9px;line-height:1.25;margin-top:2px}
+.note{background:#fff6e0;border:1px solid #f0d48a;border-radius:6px;padding:6px 9px;font-size:9.5px;margin-bottom:4px}
+h2{font-size:13px;margin:18px 0 7px;color:#2f6b45;border-bottom:1px solid #dfe5df;padding-bottom:3px}h2.saut{break-before:page;margin-top:0}
+table{width:100%;border-collapse:collapse}th{text-align:left;font-size:8.5px;text-transform:uppercase;letter-spacing:.05em;color:#6b7a70;border-bottom:1.5px solid #1d2a22;padding:4px 6px}
+td{padding:4px 6px;border-bottom:1px solid #e8ece7;vertical-align:top}.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}.g{font-weight:700}.m{color:#6b7a70;font-weight:400}
+tr.tot td{font-weight:800;border-top:1.5px solid #1d2a22;border-bottom:0}
+.pt{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+.grille{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.bloc{border:1px solid #dfe5df;border-radius:8px;padding:9px 11px;break-inside:avoid}.bloc.large{margin-bottom:10px}
+.bt{display:flex;justify-content:space-between;gap:10px;font-size:13px;font-weight:800}.bs{color:#6b7a70;font-size:9px;margin:1px 0 6px}
+tr.chl td{font-weight:700;border-bottom:0;padding-top:6px}tr.cd td{color:#4d5a52;font-size:9.5px;padding:1px 6px 1px 20px;border-bottom:0}tr.cd td.n{padding-left:6px}
+.abs{margin-top:6px;font-size:9px;color:#6d28d9;font-weight:600}
+.pied{color:#6b7a70;font-size:8.5px;margin-top:14px}`;
+    const titre = `Rapport-heures-${an}-${String(m + 1).padStart(2, "0")}`;
+    w.document.open();
+    w.document.write(`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${titre}</title>
+      <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet"><style>${css}</style></head>
+      <body><div class="imp"><button onclick="window.print()">Imprimer / Enregistrer en PDF</button><span>Choisis « Enregistrer en PDF » comme imprimante.</span></div>${out.join("")}</body></html>`);
+    w.document.close();
+    const lancer = () => { try { w.focus(); w.print(); } catch (_) { /* le bouton reste disponible */ } };
+    if (w.document.fonts && w.document.fonts.ready) w.document.fonts.ready.then(() => setTimeout(lancer, 300)); else setTimeout(lancer, 800);
+  } catch (err) {
+    w.close();
+    erreur(err);
+  }
 }
 
 // Résumé d'une semaine : chaque employé, ses heures par chantier (et les jours)
