@@ -579,3 +579,18 @@ create trigger entrees_pas_comptable before insert or update of employe_id on pu
 drop trigger if exists absences_pas_comptable on public.absences;
 create trigger absences_pas_comptable before insert or update of employe_id on public.absences
   for each row execute function public.pas_de_comptable();
+
+-- =====================================================================
+--  Vacances, maladie, férié : nombre d'heures et petite description
+--  (pour faire le bilan de l'année entre associés — rien ne va à la paie ni à QuickBooks)
+-- =====================================================================
+alter table public.absences add column if not exists heures numeric(4,2) not null default 8;
+alter table public.absences add column if not exists note text;
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'absences_heures_check') then
+    alter table public.absences add constraint absences_heures_check check (heures > 0 and heures <= 24);
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'absences_note_longueur') then
+    alter table public.absences add constraint absences_note_longueur check (note is null or length(note) <= 300);
+  end if;
+end $$;

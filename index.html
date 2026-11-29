@@ -603,7 +603,8 @@ async function chargerEntrees({ debut, fin, employeId, chantierId }) {
     return r;
   });
 }
-const TYPES_ABSENCE = { maladie: "Maladie", conge: "Congé", ferie: "Férié" };
+const TYPES_ABSENCE = { conge: "Vacances", maladie: "Maladie", ferie: "Férié" };
+const heuresAbs = (a) => Number(a && a.heures != null ? a.heures : 8);
 async function chargerAbsences({ debut, fin, employeId }) {
   return toutes(() => {
     let r = sb.from("absences").select("*").gte("date", debut).lte("date", fin).order("date");
@@ -611,23 +612,17 @@ async function chargerAbsences({ debut, fin, employeId }) {
     return r;
   });
 }
-// Bascule l'absence d'une journée : même type = retirer, autre type = changer
-async function basculerAbsence(employeId, date, type, actuelle) {
-  if (actuelle && actuelle.type === type) await q(sb.from("absences").delete().eq("id", actuelle.id));
-  else if (actuelle) await q(sb.from("absences").update({ type }).eq("id", actuelle.id));
-  else await q(sb.from("absences").insert({ employe_id: employeId, date, type }));
-}
 function boutonsAbsence(employeId, date, actuelle) {
   return h("div", { class: "absences-btns", role: "group", "aria-label": "Journée non travaillée" },
     Object.entries(TYPES_ABSENCE).map(([type, libelle]) => h("button", {
       class: "abs-" + type + (actuelle && actuelle.type === type ? " actif" : ""),
       "aria-pressed": String(Boolean(actuelle && actuelle.type === type)),
-      title: actuelle && actuelle.type === type ? `Retirer « ${libelle} »` : `Marquer la journée : ${libelle}`,
-      onclick: (ev) => avecAttente(ev.currentTarget, async () => {
-        try { await basculerAbsence(employeId, date, type, actuelle); rendre(); } catch (err) { erreur(err); }
-      }) }, libelle)));
+      title: actuelle && actuelle.type === type ? "Changer ou retirer" : `Marquer la journée : ${libelle}`,
+      onclick: () => formAbsence(employeId, date, actuelle, type) },
+      actuelle && actuelle.type === type ? `${libelle} · ${fmtNb(heuresAbs(actuelle))} h` : libelle)));
 }
-const pastilleAbsence = (a) => a ? h("span", { class: "badge abs abs-" + a.type }, TYPES_ABSENCE[a.type]) : null;
+const libAbsence = (a) => `${TYPES_ABSENCE[a.type]} ${fmtNb(heuresAbs(a))} h`;
+const pastilleAbsence = (a) => a ? h("span", { class: "badge abs abs-" + a.type, title: a.note || "" }, libAbsence(a)) : null;
 
 async function chargerReferences() {
   const [chantiers, params, codes, dernieres] = await Promise.all([
@@ -1321,7 +1316,7 @@ async function vueApprobation() {
           h("span", { class: "gras" }, fmtH(somme(liste, (e) => e.heures)))),
         sesAbsences.length ? h("div", { class: "absences-ligne" }, sesAbsences.map((a) =>
           h("button", { class: "badge abs abs-" + a.type, title: "Changer ou retirer", onclick: () => formAbsence(id, a.date, a) },
-            `${TYPES_ABSENCE[a.type]} · ${dateCourte(versDate(a.date))}`))) : null,
+            `${libAbsence(a)} · ${dateCourte(versDate(a.date))}${a.note ? " · " + a.note : ""}`))) : null,
         groupes.length ? groupes.map((g) => h("div", { class: "ligne-flex", style: { borderTop: "1px solid var(--ligne)" } },
           h("div", { style: { flex: "1", minWidth: "0" } }, (() => { const l = ligneEntree(g, true); l.style.borderTop = "0"; return l; })()),
           estVerrouillee(g) ? h("span", { style: { width: "10px" } }) : null,
@@ -1347,18 +1342,34 @@ async function vueApprobation() {
     cartes);
 }
 
-// Le bureau marque une absence pour un employé (choix de la date et du type)
-function formAbsence(employeId, dateDepart, actuelle) {
+// Vacances, maladie ou férié : heures et petite description, une journée ou plusieurs d'un coup
+function formAbsence(employeId, dateDepart, actuelle, typeDepart) {
   const champDate = h("input", { type: "date", value: dateDepart, disabled: Boolean(actuelle) });
-  let type = actuelle ? actuelle.type : "maladie";
+  const champFin = h("input", { type: "date", value: dateDepart });
+  const champH = h("input", { type: "text", inputmode: "decimal", value: fmtNb(actuelle ? heuresAbs(actuelle) : 8) });
+  const champNote = h("textarea", { maxlength: "300", placeholder: "Ex. : vacances au chalet, grippe, rendez-vous…" });
+  champNote.value = (actuelle && actuelle.note) || "";
+  const sautFds = h("input", { type: "checkbox", checked: true });
+  let type = typeDepart || (actuelle ? actuelle.type : "conge");
   const boutons = Object.entries(TYPES_ABSENCE).map(([t, lib]) => h("button", { type: "button", "data-type": t, class: t === type ? "actif" : "",
     onclick: () => { type = t; boutons.forEach((b) => b.classList.toggle("actif", b.dataset.type === t)); } }, lib));
+  const jours = () => {
+    const d0 = champDate.value, d1 = champFin.value && champFin.value > d0 ? champFin.value : d0;
+    const l = [];
+    for (let d = versDate(d0); ymd(d) <= d1; d = ajouterJours(d, 1)) if (!(sautFds.checked && d.getDay() % 6 === 0)) l.push(ymd(d));
+    return l.length ? l : [d0];
+  };
   ouvrirModal((fermer) => ({
-    titre: `${nomEmploye(employeId)} — journée non travaillée`,
+    titre: `${nomEmploye(employeId)} — vacances, maladie ou férié`,
     contenu: h("div", null,
-      h("label", { class: "champ" }, h("span", null, "Date"), champDate),
       h("div", { class: "champ" }, h("span", null, "Raison"), h("div", { class: "segment" }, boutons)),
-      h("p", { class: "muet petit" }, "C’est seulement un repère : aucune heure n’est ajoutée à la paie ni à QuickBooks.")),
+      h("div", { class: "rangee" },
+        h("label", { class: "champ" }, h("span", null, actuelle ? "Date" : "Du"), champDate),
+        actuelle ? null : h("label", { class: "champ" }, h("span", null, "Au (plusieurs jours)"), champFin)),
+      actuelle ? null : h("label", { class: "case" }, sautFds, h("span", null, "Sauter les samedis et dimanches")),
+      h("label", { class: "champ" }, h("span", null, "Heures par jour (8 = journée, 4 = demi-journée)"), champH),
+      h("label", { class: "champ" }, h("span", null, "Petite description (facultatif)"), champNote),
+      h("p", { class: "muet petit" }, "Sert à suivre les vacances et les maladies de chacun durant l’année (Rapports › Vacances et maladie). Rien n’est ajouté à la paie ni à QuickBooks.")),
     actions: [
       actuelle ? h("button", { class: "btn danger", onclick: (e) => avecAttente(e.currentTarget, async () => {
         try { await q(sb.from("absences").delete().eq("id", actuelle.id)); fermer(); rendre(); } catch (err) { erreur(err); }
@@ -1366,14 +1377,21 @@ function formAbsence(employeId, dateDepart, actuelle) {
       h("button", { class: "btn", onclick: fermer }, "Annuler"),
       h("button", { class: "btn primaire", onclick: (e) => avecAttente(e.currentTarget, async () => {
         if (!champDate.value) { toast("Choisis une date.", "erreur"); return; }
+        const hrs = Math.round(Number(String(champH.value).replace(",", ".")) * 100) / 100;
+        if (!(hrs > 0 && hrs <= 24)) { toast("Entre un nombre d’heures entre 0,5 et 24.", "erreur"); return; }
+        const donnees = { type, heures: hrs, note: champNote.value.trim() || null };
         try {
-          if (actuelle) await q(sb.from("absences").update({ type }).eq("id", actuelle.id));
+          if (actuelle) await q(sb.from("absences").update(donnees).eq("id", actuelle.id));
           else {
-            const existe = (await chargerAbsences({ debut: champDate.value, fin: champDate.value, employeId }))[0];
-            if (existe) await q(sb.from("absences").update({ type }).eq("id", existe.id));
-            else await q(sb.from("absences").insert({ employe_id: employeId, date: champDate.value, type }));
+            const liste = jours();
+            const existantes = await chargerAbsences({ debut: liste[0], fin: liste[liste.length - 1], employeId });
+            const parDate = new Map(existantes.map((a) => [a.date, a.id]));
+            for (const d of liste) if (parDate.has(d)) await q(sb.from("absences").update(donnees).eq("id", parDate.get(d)));
+            const nouvelles = liste.filter((d) => !parDate.has(d)).map((d) => ({ employe_id: employeId, date: d, ...donnees }));
+            if (nouvelles.length) await q(sb.from("absences").insert(nouvelles));
+            toast(liste.length > 1 ? `${liste.length} journées enregistrées (${fmtNb(hrs * liste.length)} h).` : "Journée enregistrée.");
           }
-          fermer(); toast("Journée marquée."); rendre();
+          fermer(); rendre();
         } catch (err) { erreur(err); }
       }) }, "Enregistrer"),
     ],
@@ -1395,8 +1413,9 @@ function selecteurPeriode(etat, apresChangement) {
 }
 
 async function vueRapports() {
-  const onglets = [["semaine", "Semaine par employé"], ["chantier", "Par chantier"], ["sommaire", "Tous les chantiers"]];
-  const contenu = S.rapportOnglet === "sommaire" ? await vueSommaire() : S.rapportOnglet === "chantier" ? await vueRapportChantier() : await vueSemaineEquipe();
+  const onglets = [["semaine", "Semaine par employé"], ["chantier", "Par chantier"], ["sommaire", "Tous les chantiers"], ["absences", "Vacances et maladie"]];
+  const contenu = S.rapportOnglet === "sommaire" ? await vueSommaire() : S.rapportOnglet === "chantier" ? await vueRapportChantier()
+    : S.rapportOnglet === "absences" ? await vueAbsencesAnnee() : await vueSemaineEquipe();
   const auj = new Date();
   const moisChoix = Array.from({ length: 12 }, (_, i) => new Date(auj.getFullYear(), auj.getMonth() - i, 1));
   if (!S.rapportMois) S.rapportMois = ymd(moisChoix[0]);
@@ -1498,7 +1517,7 @@ async function rapportMensuel(premier) {
             out.push(`<tr class="cd"><td>${libCode(code)}${lc.some((r) => r.statut === "soumis") ? "*" : ""}</td><td class="n">${nb(lc.reduce((x, r) => x + Number(r.heures), 0))}</td></tr>`);
           }
         }
-        out.push(`</table>${abs.length ? `<div class="abs">${abs.map((a) => `${esc(TYPES_ABSENCE[a.type])} ${JC[versDate(a.date).getDay()]} ${versDate(a.date).getDate()}`).join(" · ")}</div>` : ""}</div>`);
+        out.push(`</table>${abs.length ? `<div class="abs">${abs.map((a) => `${esc(TYPES_ABSENCE[a.type])} ${JC[versDate(a.date).getDay()]} ${versDate(a.date).getDate()} (${nb(heuresAbs(a))} h${a.note ? " — " + esc(a.note) : ""})`).join(" · ")}</div>` : ""}</div>`);
       }
       out.push(`</div>`);
     }
@@ -1520,7 +1539,7 @@ async function rapportMensuel(premier) {
           <tr class="tot"><td>Total</td>${pe.map((p) => `<td class="n">${nb(s2((r) => r.employe_id === p))}</td>`).join("")}<td class="n">${nb(s2(() => true))}</td></tr></tbody></table></div>`);
       }
     }
-    out.push(`<p class="pied">${absences.length ? "" : "Absences (maladie, congé, férié) : aucune ce mois-ci. "}${att ? "* = heures en attente d’approbation. " : ""}Les heures refusées ne sont pas comptées.</p>`);
+    out.push(`<p class="pied">${absences.length ? "" : "Vacances, maladie, férié : aucune journée ce mois-ci. "}${att ? "* = heures en attente d’approbation. " : ""}Les heures refusées ne sont pas comptées.</p>`);
 
     const css = `@page { size: Letter; margin: 14mm 13mm 16mm; @bottom-right { content: "Page " counter(page) " / " counter(pages); font: 9px Inter, sans-serif; color: #6b7a70; } @bottom-left { content: "Baume Réno · Rapport mensuel des heures · ${moisNom}"; font: 9px Inter, sans-serif; color: #6b7a70; } }
 *{box-sizing:border-box} body{font:10.5px/1.45 Inter,"Segoe UI",system-ui,sans-serif;color:#1d2a22;margin:0;-webkit-print-color-adjust:exact;print-color-adjust:exact}
@@ -1589,7 +1608,7 @@ async function vueSemaineEquipe() {
           h("div", { class: "j" }, ordreJours(l).map((d) => `${jourCourt(d)} ${fmtNb(somme(l.filter((e) => e.date === d), (e) => e.heures))}`).join(" · "))),
         h("span", { class: "h" }, fmtH(hrs)))),
       abs.length ? h("div", { class: "absences-ligne", style: { marginTop: "6px", padding: 0 } }, abs.map((a) =>
-        h("span", { class: "badge abs abs-" + a.type }, `${TYPES_ABSENCE[a.type]} (${jourCourt(a.date)})`))) : null,
+        h("span", { class: "badge abs abs-" + a.type, title: a.note || "" }, `${libAbsence(a)} (${jourCourt(a.date)})`))) : null,
       !siennes.length && !abs.length ? h("div", { class: "muet petit" }, "Aucune heure cette semaine.") : null);
   });
 
@@ -1726,6 +1745,56 @@ async function vueRapportChantier() {
       h("button", { class: "btn", style: { flex: "1 1 160px" }, onclick: exporter }, "Télécharger (CSV / Excel)")) : null);
 }
 
+// Bilan de l'année : vacances, maladie et fériés de chacun, pour voir si ça balance entre associés
+async function vueAbsencesAnnee() {
+  const anCourant = new Date().getFullYear();
+  if (!S.absAnnee) S.absAnnee = anCourant;
+  const an = S.absAnnee;
+  const absences = await chargerAbsences({ debut: `${an}-01-01`, fin: `${an}-12-31` });
+  const gens = [...S.profils.values()]
+    .filter((p) => p.role !== "comptable" && (p.actif || absences.some((a) => a.employe_id === p.id)))
+    .sort((a, b) => (a.role === "admin" ? 0 : 1) - (b.role === "admin" ? 0 : 1) || a.nom.localeCompare(b.nom, "fr"));
+  const stat = (id, t) => { const l = absences.filter((a) => a.employe_id === id && (!t || a.type === t)); return { n: l.length, h: somme(l, heuresAbs) }; };
+  const vm = (id) => stat(id, "conge").h + stat(id, "maladie").h;
+  const associes = gens.filter((p) => p.role === "admin");
+  const moyenne = associes.length ? associes.reduce((s, p) => s + vm(p.id), 0) / associes.length : 0;
+  const cell = (s) => h("td", { class: "num" }, s.n ? `${fmtNb(s.h)} h` : "—", s.n ? h("div", { class: "muet petit" }, `${s.n} j`) : null);
+  const ecart = (p) => {
+    if (p.role !== "admin" || associes.length < 2) return h("td", { class: "num muet" }, "—");
+    const e = Math.round((vm(p.id) - moyenne) * 10) / 10;
+    return h("td", { class: "num gras", style: { color: Math.abs(e) < 8 ? "var(--vert, #15803d)" : e > 0 ? "#b45309" : "#1d4ed8" } },
+      Math.abs(e) < 0.05 ? "0 h" : `${e > 0 ? "+" : "−"}${fmtNb(Math.abs(e))} h`);
+  };
+  const choixAn = h("div", { class: "nav-semaine no-print" },
+    h("button", { class: "btn icone", "aria-label": "Année précédente", onclick: () => { S.absAnnee = an - 1; rendre(); } }, icone("gauche")),
+    h("div", { class: "etiquette" }, `Année ${an}`,
+      h("small", null, an === anCourant ? "Cette année" : h("button", { class: "btn lien", onclick: () => { S.absAnnee = anCourant; rendre(); } }, "Revenir à cette année"))),
+    h("button", { class: "btn icone", "aria-label": "Année suivante", disabled: an >= anCourant, onclick: () => { S.absAnnee = an + 1; rendre(); } }, icone("droite")));
+  const tableau = h("div", { class: "carte" },
+    h("div", { class: "section-titre", style: { marginTop: 0 } }, `Bilan ${an}`),
+    h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, h("th", null, "Personne"), h("th", { class: "num" }, "Vacances"), h("th", { class: "num" }, "Maladie"),
+        h("th", { class: "num" }, "Vacances + maladie"), h("th", { class: "num" }, "Férié"), h("th", { class: "num" }, "Écart"))),
+      h("tbody", null, gens.map((p) => h("tr", null,
+        h("td", null, p.nom, p.role !== "admin" ? h("div", { class: "muet petit" }, "employé") : null),
+        cell(stat(p.id, "conge")), cell(stat(p.id, "maladie")),
+        h("td", { class: "num gras" }, `${fmtNb(vm(p.id))} h`),
+        cell(stat(p.id, "ferie")), ecart(p)))))),
+    h("p", { class: "muet petit", style: { marginTop: "8px" } },
+      associes.length > 1 ? `Écart = vacances + maladie de l’associé moins la moyenne des associés (${fmtNb(Math.round(moyenne * 10) / 10)} h). Plus (+) = a pris plus que la moyenne, moins (−) = a pris moins. Les fériés ne sont pas comptés dans l’écart.` : ""));
+  const details = gens.filter((p) => absences.some((a) => a.employe_id === p.id)).map((p) => h("div", { class: "carte emp-semaine" },
+    h("div", { class: "tete-emp" }, h("span", { class: "nom" }, p.nom), h("span", { class: "tot" }, `${fmtNb(stat(p.id).h)} h`)),
+    absences.filter((a) => a.employe_id === p.id).map((a) => h("div", { class: "ch" },
+      h("span", { class: "badge abs abs-" + a.type, style: { minWidth: "74px", textAlign: "center" } }, TYPES_ABSENCE[a.type]),
+      h("div", { class: "n" }, majuscule(dateCourte(versDate(a.date))), a.note ? h("div", { class: "j" }, a.note) : null),
+      estAdmin() ? h("button", { class: "h", style: { background: "none", border: 0, cursor: "pointer", textDecoration: "underline dotted" }, title: "Changer ou retirer", onclick: () => formAbsence(p.id, a.date, a) },
+        `${fmtNb(heuresAbs(a))} h`) : h("span", { class: "h" }, `${fmtNb(heuresAbs(a))} h`)))));
+  return h("div", null, choixAn, tableau,
+    estAdmin() ? h("button", { class: "btn no-print", style: { marginBottom: "12px" }, onclick: () => formAbsence(S.moi.id, ymd(new Date())) }, "+ Ajouter des vacances ou une maladie") : null,
+    details.length ? details : h("p", { class: "muet" }, `Aucune journée de vacances, maladie ou férié en ${an}.`),
+    h("button", { class: "btn plein no-print", onclick: () => window.print() }, "Imprimer ou enregistrer en PDF"));
+}
+
 async function vueSommaire() {
   const R = S.rapport;
   const entreesBrutes = await chargerEntrees({ debut: R.debut, fin: R.fin });
@@ -1818,7 +1887,7 @@ async function vuePaie() {
   const P = S.paie;
   const [entrees, absences] = await Promise.all([chargerEntrees({ debut: P.debut, fin: P.fin }), chargerAbsences({ debut: P.debut, fin: P.fin })]);
   const resumeAbsences = (id) => Object.entries(TYPES_ABSENCE)
-    .map(([t, lib]) => { const n = absences.filter((a) => a.employe_id === id && a.type === t).length; return n ? `${lib} ${n} j` : null; })
+    .map(([t, lib]) => { const l = absences.filter((a) => a.employe_id === id && a.type === t); return l.length ? `${lib} ${l.length} j (${fmtNb(somme(l, heuresAbs))} h)` : null; })
     .filter(Boolean).join(" · ");
   const employes = [...S.profils.values()].filter((p) => (p.actif && p.role !== "comptable") || entrees.some((e) => e.employe_id === p.id));
   const lignes = employes.map((p) => {
